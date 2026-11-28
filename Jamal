@@ -1,0 +1,1708 @@
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local CONFIG_FILE = "VersikHub_v3_Config.json"
+
+local Theme = {
+	Panel = Color3.fromRGB(10, 11, 24),
+	Panel2 = Color3.fromRGB(16, 18, 38),
+	Panel3 = Color3.fromRGB(26, 28, 56),
+	Accent = Color3.fromRGB(70, 140, 255),
+	Accent2 = Color3.fromRGB(165, 80, 255),
+	Text = Color3.fromRGB(245, 247, 255),
+	SubText = Color3.fromRGB(150, 156, 182),
+	Success = Color3.fromRGB(70, 220, 130),
+	Error = Color3.fromRGB(255, 75, 90),
+}
+
+local ThemePresets = {
+	{ "Ocean",   Color3.fromRGB(70, 140, 255),  Color3.fromRGB(165, 80, 255) },
+	{ "Crimson", Color3.fromRGB(255, 70, 90),   Color3.fromRGB(255, 150, 60) },
+	{ "Emerald", Color3.fromRGB(50, 220, 140),  Color3.fromRGB(40, 150, 255) },
+	{ "Sunset",  Color3.fromRGB(255, 120, 60),  Color3.fromRGB(220, 70, 255) },
+	{ "Mono",    Color3.fromRGB(235, 235, 245), Color3.fromRGB(110, 115, 140) },
+	{ "Toxic",   Color3.fromRGB(160, 255, 60),  Color3.fromRGB(40, 200, 160) },
+}
+
+local Settings = {
+	ToggleKey = Enum.KeyCode.RightShift,
+	UIScale = 1,
+	PanelTransparency = 0,
+	Blur = true,
+	Particles = true,
+	AnimBorder = true,
+	Ripples = true,
+}
+
+local ThemedBindings, Gradients, ThemeCallbacks = {}, {}, {}
+
+local function BindTheme(instance, property, themeKey)
+	instance[property] = Theme[themeKey]
+	table.insert(ThemedBindings, { instance, property, themeKey })
+end
+
+local function GetAccentSequence()
+	return ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Theme.Accent),
+		ColorSequenceKeypoint.new(0.5, Theme.Accent2),
+		ColorSequenceKeypoint.new(1, Theme.Accent),
+	})
+end
+
+local function RefreshTheme()
+	for i = #ThemedBindings, 1, -1 do
+		local binding = ThemedBindings[i]
+		if binding[1] and binding[1].Parent then
+			binding[1][binding[2]] = Theme[binding[3]]
+		else
+			table.remove(ThemedBindings, i)
+		end
+	end
+	for i = #Gradients, 1, -1 do
+		local grad = Gradients[i]
+		if grad.G and grad.G.Parent then
+			grad.G.Color = GetAccentSequence()
+		else
+			table.remove(Gradients, i)
+		end
+	end
+	for _, callback in ipairs(ThemeCallbacks) do
+		callback()
+	end
+end
+
+local function Tween(instance, duration, props, easingStyle, easingDirection)
+	local tween = TweenService:Create(
+		instance,
+		TweenInfo.new(duration, easingStyle or Enum.EasingStyle.Quad, easingDirection or Enum.EasingDirection.Out),
+		props
+	)
+	tween:Play()
+	return tween
+end
+
+local function Create(className, props, parent)
+	local inst = Instance.new(className)
+	for k, v in pairs(props) do
+		inst[k] = v
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function AddCorner(parent, radius)
+	return Create("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local function AddStroke(parent, themeKey, thickness, transparency)
+	local stroke = Create("UIStroke", { Thickness = thickness or 1, Transparency = transparency or 0 }, parent)
+	BindTheme(stroke, "Color", themeKey)
+	return stroke
+end
+
+local function AddGradient(parent, mode)
+	local grad = Create("UIGradient", {}, parent)
+	table.insert(Gradients, { G = grad, Mode = mode or "offset" })
+	grad.Color = GetAccentSequence()
+	return grad
+end
+
+-- Clean up existing instances
+local existingGui = LocalPlayer.PlayerGui:FindFirstChild("VersikHub")
+if existingGui then
+	existingGui:Destroy()
+end
+for _, child in ipairs(Lighting:GetChildren()) do
+	if child.Name == "VersikBlur" then
+		child:Destroy()
+	end
+end
+
+local ScreenGui = Create("ScreenGui", {
+	Name = "VersikHub",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 50,
+}, LocalPlayer.PlayerGui)
+
+local BlurEffect = Create("BlurEffect", { Name = "VersikBlur", Size = 0 }, Lighting)
+
+local function SetBlur(enabled)
+	Tween(BlurEffect, 0.5, { Size = (enabled and Settings.Blur) and 16 or 0 })
+end
+
+local Connections = {}
+local function Connect(signal, callback)
+	local conn = signal:Connect(callback)
+	table.insert(Connections, conn)
+	return conn
+end
+
+local RootScale
+local UpdateScale
+local SetHubOpen
+local UnloadHub
+local PromptDiscord
+
+-- Notification Container
+local NotifyContainer = Create("Frame", {
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -16, 0, 16),
+	Size = UDim2.fromOffset(290, 500),
+	BackgroundTransparency = 1,
+	ZIndex = 100,
+}, ScreenGui)
+
+Create("UIListLayout", {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	HorizontalAlignment = Enum.HorizontalAlignment.Right,
+}, NotifyContainer)
+
+local function Notify(title, message, duration)
+	duration = duration or 3
+	local wrapper = Create("Frame", { Size = UDim2.fromOffset(280, 62), BackgroundTransparency = 1 }, NotifyContainer)
+	local card = Create("Frame", {
+		Position = UDim2.fromOffset(320, 0),
+		Size = UDim2.fromScale(1, 1),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = 101,
+	}, wrapper)
+	BindTheme(card, "BackgroundColor3", "Panel2")
+	AddCorner(card, 10)
+	AddStroke(card, "Accent", 1, 0.55)
+
+	local sideBar = Create("Frame", { Size = UDim2.new(0, 4, 1, 0), BorderSizePixel = 0, ZIndex = 102 }, card)
+	BindTheme(sideBar, "BackgroundColor3", "Accent")
+	AddGradient(sideBar).Rotation = 90
+
+	local titleLabel = Create("TextLabel", {
+		Position = UDim2.fromOffset(16, 8),
+		Size = UDim2.new(1, -24, 0, 18),
+		BackgroundTransparency = 1,
+		Text = title,
+		TextSize = 13,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 102,
+	}, card)
+	BindTheme(titleLabel, "TextColor3", "Text")
+
+	local bodyLabel = Create("TextLabel", {
+		Position = UDim2.fromOffset(16, 28),
+		Size = UDim2.new(1, -24, 0, 24),
+		BackgroundTransparency = 1,
+		Text = message,
+		TextSize = 11,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextWrapped = true,
+		ZIndex = 102,
+	}, card)
+	BindTheme(bodyLabel, "TextColor3", "SubText")
+
+	local progressBar = Create("Frame", {
+		Position = UDim2.new(0, 0, 1, -2),
+		Size = UDim2.new(1, 0, 0, 2),
+		BorderSizePixel = 0,
+		ZIndex = 102,
+	}, card)
+	BindTheme(progressBar, "BackgroundColor3", "Accent")
+
+	Tween(card, 0.4, { Position = UDim2.fromOffset(0, 0) }, Enum.EasingStyle.Back)
+	Tween(progressBar, duration, { Size = UDim2.new(0, 0, 0, 2) }, Enum.EasingStyle.Linear)
+
+	task.delay(duration, function()
+		if card.Parent then
+			Tween(card, 0.3, { Position = UDim2.fromOffset(320, 0) }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+			task.wait(0.32)
+			wrapper:Destroy()
+		end
+	end)
+end
+
+-- Background Particles & Glow Orbs
+local ParticleGroups = {}
+local GlowOrbs = {}
+
+local function SpawnParticles(container, count)
+	local list = {}
+	for i = 1, count do
+		local size = math.random(2, 5)
+		local dot = Create("Frame", {
+			Size = UDim2.fromOffset(size, size),
+			Position = UDim2.fromScale(math.random(), math.random()),
+			BorderSizePixel = 0,
+			BackgroundTransparency = 0.6,
+		}, container)
+		AddCorner(dot, 99)
+		BindTheme(dot, "BackgroundColor3", (i % 2 == 0) and "Accent" or "Accent2")
+		list[i] = {
+			P = dot,
+			Speed = math.random(15, 55) / 1000,
+			Drift = (math.random() - 0.5) * 0.03,
+			Phase = math.random() * 6.28,
+			Base = math.random(45, 85) / 100,
+		}
+	end
+	table.insert(ParticleGroups, { Container = container, List = list })
+end
+
+local function SpawnGlowOrb(container, size, x, y, phase)
+	local orb = Create("Frame", {
+		Size = UDim2.fromOffset(size, size),
+		Position = UDim2.fromScale(x, y),
+		BorderSizePixel = 0,
+		BackgroundTransparency = 0.9,
+	}, container)
+	AddCorner(orb, 999)
+	BindTheme(orb, "BackgroundColor3", (#GlowOrbs % 2 == 0) and "Accent" or "Accent2")
+	table.insert(GlowOrbs, { O = orb, X = x, Y = y, Phase = phase, Container = container })
+end
+
+local function AddAnimatedBorder(parent, thickness)
+	local stroke = Create("UIStroke", {
+		Thickness = thickness,
+		Color = Color3.new(1, 1, 1),
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, parent)
+	AddGradient(stroke, "rotate")
+	return stroke
+end
+
+local function GetCurrentScale()
+	return RootScale and RootScale.Scale or 1
+end
+
+local function SpawnRipple(button, input)
+	if not Settings.Ripples then
+		return
+	end
+	local scale = GetCurrentScale()
+	local relPos = (Vector2.new(input.Position.X, input.Position.Y) - button.AbsolutePosition) / scale
+	local maxDiameter = math.max(button.AbsoluteSize.X, button.AbsoluteSize.Y) / scale * 2.2
+	local circle = Create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(relPos.X, relPos.Y),
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.7,
+		BorderSizePixel = 0,
+		ZIndex = button.ZIndex + 5,
+	}, button)
+	AddCorner(circle, 999)
+	Tween(circle, 0.55, { Size = UDim2.fromOffset(maxDiameter, maxDiameter), BackgroundTransparency = 1 })
+	task.delay(0.6, function()
+		circle:Destroy()
+	end)
+end
+
+local function EnableRipples(button)
+	button.ClipsDescendants = true
+	button.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			SpawnRipple(button, input)
+		end
+	end)
+end
+
+-- Procedural "V" Logo Builder
+local function CreateLogo(parent, size, position, zIndex, transparentBg)
+	zIndex = zIndex or 6
+	local customImage = ""
+	local frame = Create("Frame", {
+		Position = position,
+		Size = UDim2.fromOffset(size, size),
+		BorderSizePixel = 0,
+		ZIndex = zIndex,
+	}, parent)
+	BindTheme(frame, "BackgroundColor3", "Panel2")
+	AddCorner(frame, math.floor(size * 0.3))
+
+	if transparentBg then
+		frame.BackgroundTransparency = 1
+	else
+		AddAnimatedBorder(frame, math.max(1.5, size / 28))
+	end
+
+	if customImage ~= "" then
+		Create("ImageLabel", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			Image = customImage,
+			ScaleType = Enum.ScaleType.Fit,
+			ZIndex = zIndex + 1,
+		}, frame)
+		return frame
+	end
+
+	local glow = Create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(0.82, 0.82),
+		BackgroundTransparency = 0.86,
+		BorderSizePixel = 0,
+		ZIndex = zIndex + 1,
+	}, frame)
+	BindTheme(glow, "BackgroundColor3", "Accent")
+	AddCorner(glow, 999)
+
+	local diamondSize = size * 0.56
+	local diamond = Create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(diamondSize, diamondSize),
+		Rotation = 45,
+		BackgroundTransparency = 0.25,
+		BorderSizePixel = 0,
+		ZIndex = zIndex + 2,
+	}, frame)
+	BindTheme(diamond, "BackgroundColor3", "Panel")
+	AddCorner(diamond, math.max(2, math.floor(size * 0.1)))
+	AddAnimatedBorder(diamond, math.max(1.5, size / 24))
+
+	local vLabel = Create("TextLabel", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.52),
+		Size = UDim2.fromOffset(size * 0.6, size * 0.6),
+		BackgroundTransparency = 1,
+		Text = "V",
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBlack,
+		TextSize = math.floor(size * 0.46),
+		ZIndex = zIndex + 3,
+	}, frame)
+	AddGradient(vLabel, "static").Rotation = 90
+
+	local topGem = Create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(size * 0.5, size * 0.105),
+		Size = UDim2.fromOffset(math.max(3, size * 0.1), math.max(3, size * 0.1)),
+		Rotation = 45,
+		BorderSizePixel = 0,
+		ZIndex = zIndex + 4,
+	}, frame)
+	BindTheme(topGem, "BackgroundColor3", "Accent2")
+	return frame
+end
+
+-- Main Hub Window
+local Root = Create("Frame", {
+	Name = "Root",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(700, 470),
+	BackgroundTransparency = 1,
+	Visible = true,
+}, ScreenGui)
+
+RootScale = Create("UIScale", { Scale = 1 }, Root)
+
+-- Outer Glow Layers
+for _, layer in ipairs({ { 6, 0.93 }, { 16, 0.96 }, { 28, 0.98 } }) do
+	local glowFrame = Create("Frame", {
+		Position = UDim2.fromOffset(-layer[1], -layer[1]),
+		Size = UDim2.new(1, layer[1] * 2, 1, layer[1] * 2),
+		BorderSizePixel = 0,
+		BackgroundTransparency = layer[2],
+		ZIndex = 1,
+	}, Root)
+	BindTheme(glowFrame, "BackgroundColor3", "Accent")
+	AddCorner(glowFrame, 18 + layer[1])
+end
+
+local MainCanvas = Create("CanvasGroup", {
+	Size = UDim2.fromScale(1, 1),
+	BorderSizePixel = 0,
+	ZIndex = 2,
+}, Root)
+BindTheme(MainCanvas, "BackgroundColor3", "Panel")
+AddCorner(MainCanvas, 18)
+AddAnimatedBorder(MainCanvas, 2)
+
+local BgEffectsLayer = Create("Frame", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	ZIndex = 1,
+}, MainCanvas)
+SpawnGlowOrb(BgEffectsLayer, 380, -0.15, -0.3, 0)
+SpawnGlowOrb(BgEffectsLayer, 340, 0.6, 0.45, 2.2)
+SpawnGlowOrb(BgEffectsLayer, 260, 0.25, 0.8, 4)
+SpawnParticles(BgEffectsLayer, 36)
+
+-- Topbar / Header
+local TopBar = Create("Frame", {
+	Size = UDim2.new(1, 0, 0, 62),
+	BackgroundTransparency = 0.35,
+	BorderSizePixel = 0,
+	ZIndex = 4,
+}, MainCanvas)
+BindTheme(TopBar, "BackgroundColor3", "Panel2")
+CreateLogo(TopBar, 40, UDim2.fromOffset(16, 11), 5)
+
+local TitleLabel = Create("TextLabel", {
+	Position = UDim2.fromOffset(68, 8),
+	Size = UDim2.fromOffset(170, 28),
+	BackgroundTransparency = 1,
+	Text = "VERSIK HUB",
+	TextSize = 22,
+	Font = Enum.Font.GothamBlack,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ZIndex = 5,
+}, TopBar)
+BindTheme(TitleLabel, "TextColor3", "Text")
+AddGradient(TitleLabel)
+
+local HubBadge = Create("TextLabel", {
+	Position = UDim2.fromOffset(198, 14),
+	Size = UDim2.fromOffset(40, 18),
+	BorderSizePixel = 0,
+	Text = "HUB",
+	TextSize = 10,
+	Font = Enum.Font.GothamBold,
+	ZIndex = 5,
+}, TopBar)
+BindTheme(HubBadge, "BackgroundColor3", "Accent")
+BindTheme(HubBadge, "TextColor3", "Text")
+AddCorner(HubBadge, 9)
+AddGradient(HubBadge)
+
+local StatusLabel = Create("TextLabel", {
+	Position = UDim2.fromOffset(69, 36),
+	Size = UDim2.new(1, -100, 0, 18),
+	BackgroundTransparency = 1,
+	Text = "●  CONNECTED",
+	TextSize = 10,
+	Font = Enum.Font.GothamBold,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ZIndex = 5,
+}, TopBar)
+BindTheme(StatusLabel, "TextColor3", "Success")
+
+local CloseBtn = Create("TextButton", {
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, -16, 0.5, 0),
+	Size = UDim2.fromOffset(34, 34),
+	BorderSizePixel = 0,
+	Text = "×",
+	TextSize = 22,
+	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
+	ZIndex = 5,
+}, TopBar)
+BindTheme(CloseBtn, "BackgroundColor3", "Panel3")
+BindTheme(CloseBtn, "TextColor3", "Text")
+AddCorner(CloseBtn, 10)
+EnableRipples(CloseBtn)
+CloseBtn.MouseEnter:Connect(function()
+	Tween(CloseBtn, 0.15, { BackgroundColor3 = Theme.Error })
+end)
+CloseBtn.MouseLeave:Connect(function()
+	Tween(CloseBtn, 0.15, { BackgroundColor3 = Theme.Panel3 })
+end)
+
+local DiscordTopBtn = Create("TextButton", {
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, -58, 0.5, 0),
+	Size = UDim2.fromOffset(96, 34),
+	BorderSizePixel = 0,
+	Text = "DISCORD",
+	TextSize = 10,
+	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
+	ZIndex = 5,
+}, TopBar)
+BindTheme(DiscordTopBtn, "BackgroundColor3", "Accent")
+BindTheme(DiscordTopBtn, "TextColor3", "Text")
+AddCorner(DiscordTopBtn, 10)
+AddGradient(DiscordTopBtn)
+EnableRipples(DiscordTopBtn)
+DiscordTopBtn.Activated:Connect(function()
+	PromptDiscord()
+end)
+
+-- Sidebar & Navigation
+local Sidebar = Create("Frame", {
+	Position = UDim2.fromOffset(12, 74),
+	Size = UDim2.new(0, 150, 1, -86),
+	BackgroundTransparency = 0.25,
+	BorderSizePixel = 0,
+	ZIndex = 4,
+}, MainCanvas)
+BindTheme(Sidebar, "BackgroundColor3", "Panel2")
+AddCorner(Sidebar, 14)
+AddStroke(Sidebar, "Accent", 1, 0.9)
+
+local TabHighlight = Create("Frame", {
+	Position = UDim2.fromOffset(8, 10),
+	Size = UDim2.new(1, -16, 0, 38),
+	BorderSizePixel = 0,
+	ZIndex = 5,
+}, Sidebar)
+BindTheme(TabHighlight, "BackgroundColor3", "Accent")
+AddCorner(TabHighlight, 10)
+AddGradient(TabHighlight)
+
+local VersionLabel = Create("TextLabel", {
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, 0, 1, -8),
+	Size = UDim2.new(1, 0, 0, 16),
+	BackgroundTransparency = 1,
+	Text = "v3.0  ·  Hub Panel",
+	TextSize = 9,
+	Font = Enum.Font.Gotham,
+	ZIndex = 6,
+}, Sidebar)
+BindTheme(VersionLabel, "TextColor3", "SubText")
+
+local PagesCanvas = Create("CanvasGroup", {
+	Position = UDim2.fromOffset(174, 74),
+	Size = UDim2.new(1, -186, 1, -86),
+	BackgroundTransparency = 1,
+	ZIndex = 4,
+}, MainCanvas)
+
+local Pages, TabButtons, TabIndices, LayoutOrders = {}, {}, {}, {}
+local ActiveTab
+
+local function NextLayoutOrder(container)
+	LayoutOrders[container] = (LayoutOrders[container] or 0) + 1
+	return LayoutOrders[container]
+end
+
+local function SwitchTab(tabName, instant)
+	if ActiveTab == tabName and not instant then
+		return
+	end
+	ActiveTab = tabName
+	for name, page in pairs(Pages) do
+		page.Visible = (name == tabName)
+	end
+	for name, btn in pairs(TabButtons) do
+		Tween(btn, 0.25, { TextColor3 = (name == tabName) and Theme.Text or Theme.SubText })
+	end
+	local targetY = 10 + (TabIndices[tabName] - 1) * 44
+	if instant then
+		TabHighlight.Position = UDim2.fromOffset(8, targetY)
+	else
+		Tween(TabHighlight, 0.35, { Position = UDim2.fromOffset(8, targetY) }, Enum.EasingStyle.Back)
+	end
+	PagesCanvas.GroupTransparency = 1
+	Pages[tabName].Position = UDim2.fromOffset(0, 20)
+	Tween(PagesCanvas, 0.3, { GroupTransparency = 0 })
+	Tween(Pages[tabName], 0.35, { Position = UDim2.fromOffset(0, 0) }, Enum.EasingStyle.Quint)
+end
+
+local function CreateTab(tabName, icon)
+	local count = 0
+	for _ in pairs(Pages) do
+		count += 1
+	end
+	count += 1
+	TabIndices[tabName] = count
+
+	local btn = Create("TextButton", {
+		Position = UDim2.fromOffset(8, 10 + (count - 1) * 44),
+		Size = UDim2.new(1, -16, 0, 38),
+		BackgroundTransparency = 1,
+		Text = "  " .. icon .. "   " .. tabName,
+		TextSize = 13,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		AutoButtonColor = false,
+		ZIndex = 7,
+		TextColor3 = Theme.SubText,
+	}, Sidebar)
+	TabButtons[tabName] = btn
+
+	btn.MouseEnter:Connect(function()
+		if ActiveTab ~= tabName then
+			Tween(btn, 0.15, { TextColor3 = Theme.Text })
+		end
+	end)
+	btn.MouseLeave:Connect(function()
+		if ActiveTab ~= tabName then
+			Tween(btn, 0.15, { TextColor3 = Theme.SubText })
+		end
+	end)
+
+	local page = Create("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		Visible = false,
+	}, PagesCanvas)
+	BindTheme(page, "ScrollBarImageColor3", "Accent")
+	Create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+	Create("UIPadding", { PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10) }, page)
+
+	Pages[tabName] = page
+	btn.Activated:Connect(function()
+		SwitchTab(tabName)
+	end)
+	return page
+end
+
+-- UI Component Builders
+local function CreateCard(parent, height)
+	local card = Create("Frame", {
+		Size = UDim2.new(1, 0, 0, height or 52),
+		BorderSizePixel = 0,
+		BackgroundTransparency = 0.2,
+		LayoutOrder = NextLayoutOrder(parent),
+	}, parent)
+	BindTheme(card, "BackgroundColor3", "Panel2")
+	AddCorner(card, 12)
+	local stroke = AddStroke(card, "Accent", 1, 0.9)
+	card.MouseEnter:Connect(function()
+		Tween(stroke, 0.2, { Transparency = 0.45 })
+		Tween(card, 0.2, { BackgroundTransparency = 0.05 })
+	end)
+	card.MouseLeave:Connect(function()
+		Tween(stroke, 0.2, { Transparency = 0.9 })
+		Tween(card, 0.2, { BackgroundTransparency = 0.2 })
+	end)
+	return card
+end
+
+local function CreateLabel(parent, text, pos, size, textSize, themeKey, bold)
+	local lbl = Create("TextLabel", {
+		Position = pos,
+		Size = size,
+		BackgroundTransparency = 1,
+		Text = text,
+		TextSize = textSize,
+		Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ZIndex = 5,
+	}, parent)
+	BindTheme(lbl, "TextColor3", themeKey)
+	return lbl
+end
+
+local function CreateSection(parent, title)
+	local sec = Create("Frame", {
+		Size = UDim2.new(1, 0, 0, 24),
+		BackgroundTransparency = 1,
+		LayoutOrder = NextLayoutOrder(parent),
+	}, parent)
+	CreateLabel(sec, string.upper(title), UDim2.fromOffset(2, 4), UDim2.new(0, 200, 0, 16), 11, "Accent", true)
+	local line = Create("Frame", {
+		Position = UDim2.new(0, 14 + #title * 7, 0.5, 0),
+		Size = UDim2.new(1, -(20 + #title * 7), 0, 1),
+		BorderSizePixel = 0,
+		BackgroundTransparency = 0.7,
+	}, sec)
+	BindTheme(line, "BackgroundColor3", "Accent")
+end
+
+local function CreateButton(parent, title, subtitle, btnText, callback)
+	local card = CreateCard(parent, 54)
+	CreateLabel(card, title, UDim2.fromOffset(14, 8), UDim2.new(1, -130, 0, 20), 13, "Text", true)
+	CreateLabel(card, subtitle, UDim2.fromOffset(14, 29), UDim2.new(1, -130, 0, 16), 10, "SubText")
+	local btn = Create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(100, 32),
+		BorderSizePixel = 0,
+		Text = btnText or "RUN",
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		AutoButtonColor = false,
+		ZIndex = 6,
+	}, card)
+	BindTheme(btn, "BackgroundColor3", "Accent")
+	BindTheme(btn, "TextColor3", "Text")
+	AddCorner(btn, 9)
+	AddGradient(btn)
+	EnableRipples(btn)
+	btn.MouseEnter:Connect(function()
+		Tween(btn, 0.15, { Size = UDim2.fromOffset(106, 34) })
+	end)
+	btn.MouseLeave:Connect(function()
+		Tween(btn, 0.15, { Size = UDim2.fromOffset(100, 32) })
+	end)
+	btn.Activated:Connect(callback)
+	return card
+end
+
+local function CreateToggle(parent, title, subtitle, default, callback)
+	local state = default or false
+	local card = CreateCard(parent, 54)
+	CreateLabel(card, title, UDim2.fromOffset(14, 8), UDim2.new(1, -90, 0, 20), 13, "Text", true)
+	CreateLabel(card, subtitle, UDim2.fromOffset(14, 29), UDim2.new(1, -90, 0, 16), 10, "SubText")
+
+	local switchBtn = Create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(46, 24),
+		BorderSizePixel = 0,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 6,
+	}, card)
+	AddCorner(switchBtn, 12)
+	AddGradient(switchBtn)
+	EnableRipples(switchBtn)
+
+	local knob = Create("Frame", {
+		Size = UDim2.fromOffset(18, 18),
+		Position = UDim2.fromOffset(3, 3),
+		BorderSizePixel = 0,
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		ZIndex = 7,
+	}, switchBtn)
+	AddCorner(knob, 9)
+
+	local function UpdateVisual(animate)
+		local targetPos = state and UDim2.fromOffset(25, 3) or UDim2.fromOffset(3, 3)
+		if animate then
+			Tween(knob, 0.25, { Position = targetPos }, Enum.EasingStyle.Back)
+		else
+			knob.Position = targetPos
+		end
+		switchBtn.BackgroundColor3 = state and Theme.Accent or Theme.Panel3
+		switchBtn:FindFirstChildOfClass("UIGradient").Enabled = state
+	end
+	UpdateVisual(false)
+	table.insert(ThemeCallbacks, function()
+		UpdateVisual(false)
+	end)
+
+	local function SetState(newState)
+		state = newState
+		UpdateVisual(true)
+		callback(state)
+	end
+	switchBtn.Activated:Connect(function()
+		SetState(not state)
+	end)
+	return { Set = SetState, Get = function() return state end }
+end
+
+local function CreateSlider(parent, title, minVal, maxVal, defaultVal, step, callback)
+	local value = defaultVal
+	local card = CreateCard(parent, 60)
+	CreateLabel(card, title, UDim2.fromOffset(14, 7), UDim2.new(1, -90, 0, 20), 13, "Text", true)
+	local valLabel = CreateLabel(card, tostring(defaultVal), UDim2.new(1, -76, 0, 7), UDim2.fromOffset(62, 20), 12, "SubText")
+	valLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+	local track = Create("Frame", {
+		Position = UDim2.fromOffset(14, 42),
+		Size = UDim2.new(1, -28, 0, 6),
+		BorderSizePixel = 0,
+		ZIndex = 5,
+	}, card)
+	BindTheme(track, "BackgroundColor3", "Panel3")
+	AddCorner(track, 3)
+
+	local fill = Create("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, track)
+	BindTheme(fill, "BackgroundColor3", "Accent")
+	AddCorner(fill, 3)
+	AddGradient(fill)
+
+	local thumb = Create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.fromOffset(14, 14),
+		BorderSizePixel = 0,
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		ZIndex = 7,
+	}, track)
+	AddCorner(thumb, 7)
+
+	local hitBox = Create("TextButton", {
+		Size = UDim2.new(1, 0, 0, 28),
+		Position = UDim2.fromOffset(0, -11),
+		BackgroundTransparency = 1,
+		Text = "",
+		ZIndex = 8,
+	}, track)
+
+	local function SetValue(v, silent)
+		v = math.clamp(v, minVal, maxVal)
+		v = math.floor(v / step + 0.5) * step
+		v = tonumber(string.format("%.3f", v))
+		value = v
+		local alpha = (v - minVal) / (maxVal - minVal)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		thumb.Position = UDim2.fromScale(alpha, 0.5)
+		valLabel.Text = tostring(v)
+		if not silent then
+			callback(v)
+		end
+	end
+	SetValue(defaultVal, true)
+
+	local dragging = false
+	local function UpdateFromInput(input)
+		local alpha = (input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X
+		SetValue(minVal + (maxVal - minVal) * math.clamp(alpha, 0, 1))
+	end
+
+	hitBox.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			Tween(thumb, 0.15, { Size = UDim2.fromOffset(20, 20) }, Enum.EasingStyle.Back)
+			UpdateFromInput(input)
+		end
+	end)
+	Connect(UserInputService.InputEnded, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			Tween(thumb, 0.15, { Size = UDim2.fromOffset(14, 14) })
+		end
+	end)
+	Connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			UpdateFromInput(input)
+		end
+	end)
+	return { Set = SetValue, Get = function() return value end }
+end
+
+-- ==========================================
+-- TAB 1: HOME
+-- ==========================================
+local HomePage = CreateTab("Home", "⌂")
+CreateSection(HomePage, "Games")
+
+local URL_MM2 = "https://pastebin.com/raw/sCTg2jJc"
+local URL_ADMIN = "https://pastebin.com/raw/1ncUttcG"
+local URL_AIMBOT = "https://pastebin.com/raw/itrSVrGv"
+
+local function LoadExternalScript(name, url, opts)
+	opts = opts or {}
+	Notify(name, "Loading...", 2)
+	task.spawn(function()
+		local ok, err = pcall(function()
+			loadstring(game:HttpGet(url))()
+		end)
+		if ok and opts.Check and not opts.Check() then
+			ok, err = false, "script did not finish loading"
+		end
+		if ok then
+			if opts.CloseHub then
+				UnloadHub()
+			else
+				SetHubOpen(false)
+			end
+		else
+			Notify(name, "Failed to load: " .. tostring(err), 6)
+		end
+	end)
+end
+
+local function HttpRequest(reqOpts)
+	local reqFunc = (syn and syn.request)
+		or http_request
+		or request
+		or (http and http.request)
+		or (fluxus and fluxus.request)
+	if not reqFunc then
+		return nil
+	end
+	local ok, res = pcall(reqFunc, reqOpts)
+	return ok and res or nil
+end
+
+local DISCORD_INVITE_URL = "https://discord.gg/XY5SJq2Z8E"
+local DISCORD_INVITE_CODE = "XY5SJq2Z8E"
+
+function PromptDiscord()
+	local copied = pcall(function()
+		setclipboard(DISCORD_INVITE_URL)
+	end)
+	HttpRequest({
+		Url = "http://127.0.0.1:6463/rpc?v=1",
+		Method = "POST",
+		Headers = {
+			["Content-Type"] = "application/json",
+			["Origin"] = "https://discord.com",
+		},
+		Body = HttpService:JSONEncode({
+			cmd = "INVITE_BROWSER",
+			args = { code = DISCORD_INVITE_CODE },
+			nonce = HttpService:GenerateGUID(false),
+		}),
+	})
+	Notify("Discord", copied and "Invite copied to your clipboard." or DISCORD_INVITE_URL, 5)
+end
+
+local function CreateScriptCard(title, subtitle, callback, btnText)
+	local card = CreateButton(HomePage, title, subtitle, btnText or "LOAD", callback)
+	for _, child in ipairs(card:GetChildren()) do
+		if child:IsA("TextLabel") then
+			child.Position += UDim2.fromOffset(46, 0)
+			child.Size -= UDim2.fromOffset(46, 0)
+		end
+	end
+	CreateLogo(card, 36, UDim2.fromOffset(10, 9), 6)
+	return card
+end
+
+CreateScriptCard("Murder Mystery 2", "Loads the MM2 script and hides the hub.", function()
+	LoadExternalScript("Murder Mystery 2", URL_MM2)
+end)
+
+CreateSection(HomePage, "All Games")
+
+CreateScriptCard("Admin Panel", "Loads the admin panel and closes the hub.", function()
+	LoadExternalScript("Admin Panel", URL_ADMIN, {
+		CloseHub = true,
+		Check = function()
+			return _G.VersikAdmin ~= nil
+		end,
+	})
+end)
+
+CreateScriptCard("Universal Aimbot", "FOV circle aimbot. Works in any game.", function()
+	LoadExternalScript("Universal Aimbot", URL_AIMBOT, {
+		CloseHub = true,
+		Check = function()
+			return _G.VersikAimbot ~= nil
+		end,
+	})
+end)
+
+CreateSection(HomePage, "Community")
+
+CreateScriptCard("Join Discord", "Get updates, support and new scripts.", function()
+	PromptDiscord()
+end, "JOIN")
+
+-- ==========================================
+-- TAB 2: SUGGEST (And Admin "Suggestions" Tab)
+-- ==========================================
+do
+	local TextService = game:GetService("TextService")
+	local ADMIN_USERNAME = "jamal9eats"
+	local SUGGEST_API_URL = ""
+	local SUGGEST_WEBHOOK_URL = ""
+	local SUGGESTIONS_FILE = "VersikSuggestions.json"
+	local COOLDOWN_SECONDS = 30
+
+	SUGGEST_API_URL = SUGGEST_API_URL:gsub("/+$", "")
+	local isAdmin = string.lower(LocalPlayer.Name) == string.lower(ADMIN_USERNAME)
+
+	local function IsHttpSuccess(res)
+		return res ~= nil and (res.Success == true or (res.StatusCode ~= nil and res.StatusCode >= 200 and res.StatusCode < 300))
+	end
+
+	local function LoadLocalSuggestions()
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(readfile(SUGGESTIONS_FILE))
+		end)
+		return (ok and type(data) == "table") and data or {}
+	end
+
+	local function SaveLocalSuggestions(data)
+		pcall(function()
+			writefile(SUGGESTIONS_FILE, HttpService:JSONEncode(data))
+		end)
+	end
+
+	local function SubmitSuggestion(payload)
+		local status = "failed"
+		if SUGGEST_API_URL ~= "" then
+			local res = HttpRequest({
+				Url = SUGGEST_API_URL .. "/suggestions.json",
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode(payload),
+			})
+			if IsHttpSuccess(res) then
+				status = "online"
+			end
+		else
+			local list = LoadLocalSuggestions()
+			table.insert(list, payload)
+			SaveLocalSuggestions(list)
+			status = "local"
+		end
+
+		if SUGGEST_WEBHOOK_URL ~= "" then
+			local content = string.format(
+				"**New script suggestion**\n**From:** %s (%d)\n**Title:** %s\n**Details:** %s",
+				payload.user,
+				payload.userId,
+				payload.title,
+				payload.details
+			)
+			HttpRequest({
+				Url = SUGGEST_WEBHOOK_URL,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({
+					content = string.sub(content, 1, 1900),
+					allowed_mentions = { parse = {} },
+				}),
+			})
+		end
+		return status
+	end
+
+	local function CreateTextInput(parent, label, placeholder, boxHeight, maxChars)
+		local card = CreateCard(parent, boxHeight + 40)
+		CreateLabel(card, label, UDim2.fromOffset(14, 8), UDim2.new(1, -28, 0, 18), 13, "Text", true)
+		local box = Create("TextBox", {
+			Position = UDim2.fromOffset(10, 32),
+			Size = UDim2.new(1, -20, 0, boxHeight),
+			BorderSizePixel = 0,
+			Text = "",
+			PlaceholderText = placeholder,
+			TextSize = 12,
+			Font = Enum.Font.Gotham,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			TextWrapped = true,
+			MultiLine = boxHeight > 40,
+			ClearTextOnFocus = false,
+			ZIndex = 6,
+		}, card)
+		BindTheme(box, "BackgroundColor3", "Panel3")
+		BindTheme(box, "TextColor3", "Text")
+		BindTheme(box, "PlaceholderColor3", "SubText")
+		AddCorner(box, 9)
+		AddStroke(box, "Accent", 1, 0.8)
+		Create("UIPadding", {
+			PaddingLeft = UDim.new(0, 10),
+			PaddingRight = UDim.new(0, 10),
+			PaddingTop = UDim.new(0, 8),
+		}, box)
+		box:GetPropertyChangedSignal("Text"):Connect(function()
+			if #box.Text > maxChars then
+				box.Text = string.sub(box.Text, 1, maxChars)
+			end
+		end)
+		return box
+	end
+
+	local SuggestPage = CreateTab("Suggest", "✎")
+	CreateSection(SuggestPage, "Suggest a Script")
+
+	local TitleInput = CreateTextInput(SuggestPage, "Script / Game Name", "e.g. Blox Fruits auto farm", 34, 60)
+	local DetailsInput = CreateTextInput(SuggestPage, "Details", "What should the script do? Add links if you have any.", 110, 400)
+	local lastSubmitTime = -COOLDOWN_SECONDS
+
+	CreateButton(SuggestPage, "Send Suggestion", "Goes straight to the Versik team.", "SEND", function()
+		local title = string.match(TitleInput.Text, "^%s*(.-)%s*$")
+		local details = string.match(DetailsInput.Text, "^%s*(.-)%s*$")
+		if #title < 3 then
+			Notify("Suggest", "Please enter a script or game name.", 3)
+			return
+		end
+		if os.clock() - lastSubmitTime < COOLDOWN_SECONDS then
+			Notify("Suggest", "Please wait a little before sending another.", 3)
+			return
+		end
+		lastSubmitTime = os.clock()
+		task.spawn(function()
+			local result = SubmitSuggestion({
+				user = LocalPlayer.Name,
+				userId = LocalPlayer.UserId,
+				title = title,
+				details = details,
+				placeId = game.PlaceId,
+				time = os.time(),
+			})
+			if result == "online" then
+				Notify("Suggest", "Thanks! Your suggestion was sent.", 4)
+				TitleInput.Text = ""
+				DetailsInput.Text = ""
+			elseif result == "local" then
+				Notify("Suggest", "Saved on this device (no suggestion server is set up yet).", 5)
+				TitleInput.Text = ""
+				DetailsInput.Text = ""
+			else
+				lastSubmitTime = -COOLDOWN_SECONDS
+				Notify("Suggest", "Couldn't send right now. Try again later.", 4)
+			end
+		end)
+	end)
+
+	-- Admin-Only "Suggestions" Viewer Tab (unlocked for jamal9eats)
+	local function CreateAdminSuggestionsTab()
+		local AdminPage = CreateTab("Suggestions", "✉")
+		CreateSection(AdminPage, "Player Suggestions")
+		local RefreshList
+		CreateButton(AdminPage, "Refresh", "Load the newest suggestions.", "REFRESH", function()
+			RefreshList()
+		end)
+
+		local ListContainer = Create("Frame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			LayoutOrder = NextLayoutOrder(AdminPage),
+		}, AdminPage)
+		Create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, ListContainer)
+
+		local function FetchSuggestions()
+			local items = {}
+			if SUGGEST_API_URL ~= "" then
+				local res = HttpRequest({ Url = SUGGEST_API_URL .. "/suggestions.json", Method = "GET" })
+				if IsHttpSuccess(res) and res.Body then
+					local ok, decoded = pcall(function()
+						return HttpService:JSONDecode(res.Body)
+					end)
+					if ok and type(decoded) == "table" then
+						for id, entry in pairs(decoded) do
+							if type(entry) == "table" then
+								entry.id = id
+								table.insert(items, entry)
+							end
+						end
+					end
+				end
+			else
+				for idx, entry in ipairs(LoadLocalSuggestions()) do
+					entry.id = idx
+					table.insert(items, entry)
+				end
+			end
+			table.sort(items, function(a, b)
+				return (a.time or 0) > (b.time or 0)
+			end)
+			return items
+		end
+
+		local function DeleteSuggestion(item)
+			if SUGGEST_API_URL ~= "" then
+				HttpRequest({
+					Url = SUGGEST_API_URL .. "/suggestions/" .. tostring(item.id) .. ".json",
+					Method = "DELETE",
+				})
+			else
+				local list = LoadLocalSuggestions()
+				table.remove(list, tonumber(item.id))
+				SaveLocalSuggestions(list)
+			end
+		end
+
+		local function RenderSuggestions(items)
+			for _, child in ipairs(ListContainer:GetChildren()) do
+				if child:IsA("Frame") then
+					child:Destroy()
+				end
+			end
+			if #items == 0 then
+				local emptyCard = CreateCard(ListContainer, 54)
+				CreateLabel(emptyCard, "No suggestions yet", UDim2.fromOffset(14, 8), UDim2.new(1, -28, 0, 20), 13, "Text", true)
+				CreateLabel(emptyCard, "New ones from players will show up here.", UDim2.fromOffset(14, 29), UDim2.new(1, -28, 0, 16), 10, "SubText")
+				return
+			end
+			for _, item in ipairs(items) do
+				local details = tostring(item.details or "")
+				local textHeight = details == "" and 0 or TextService:GetTextSize(details, 11, Enum.Font.Gotham, Vector2.new(390, 2000)).Y
+				local card = CreateCard(ListContainer, 56 + textHeight)
+				CreateLabel(card, tostring(item.title or "Untitled"), UDim2.fromOffset(14, 8), UDim2.new(1, -100, 0, 20), 13, "Text", true)
+				CreateLabel(
+					card,
+					string.format("from %s  ·  %s", tostring(item.user or "?"), os.date("%Y-%m-%d %H:%M", tonumber(item.time) or 0)),
+					UDim2.fromOffset(14, 28),
+					UDim2.new(1, -100, 0, 14),
+					10,
+					"SubText"
+				)
+				if textHeight > 0 then
+					local detailLbl = CreateLabel(card, details, UDim2.fromOffset(14, 48), UDim2.new(1, -100, 0, textHeight + 4), 11, "Text")
+					detailLbl.TextWrapped = true
+					detailLbl.TextYAlignment = Enum.TextYAlignment.Top
+				end
+				local delBtn = Create("TextButton", {
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -12, 0, 10),
+					Size = UDim2.fromOffset(64, 26),
+					BorderSizePixel = 0,
+					Text = "DELETE",
+					TextSize = 10,
+					Font = Enum.Font.GothamBold,
+					AutoButtonColor = false,
+					ZIndex = 6,
+				}, card)
+				BindTheme(delBtn, "BackgroundColor3", "Panel3")
+				BindTheme(delBtn, "TextColor3", "Text")
+				AddCorner(delBtn, 8)
+				EnableRipples(delBtn)
+				delBtn.Activated:Connect(function()
+					task.spawn(function()
+						DeleteSuggestion(item)
+						RefreshList()
+					end)
+				end)
+			end
+		end
+
+		function RefreshList()
+			task.spawn(function()
+				RenderSuggestions(FetchSuggestions())
+			end)
+		end
+		RefreshList()
+	end
+
+	if isAdmin then
+		CreateAdminSuggestionsTab()
+	end
+end
+
+-- ==========================================
+-- TAB 3: SETTINGS
+-- ==========================================
+local SettingsPage = CreateTab("Settings", "⚙")
+local ColorSliders = {}
+
+local function SyncColorSliders()
+	for _, entry in ipairs(ColorSliders) do
+		entry.Slider.Set(math.floor(Theme[entry.Key][entry.Channel] * 255 + 0.5), true)
+	end
+end
+
+CreateSection(SettingsPage, "Theme Presets")
+do
+	local presetCard = CreateCard(SettingsPage, 76)
+	CreateLabel(presetCard, "Pick a preset", UDim2.fromOffset(14, 8), UDim2.new(1, -28, 0, 18), 13, "Text", true)
+	for i, preset in ipairs(ThemePresets) do
+		local swatch = Create("TextButton", {
+			Position = UDim2.fromOffset(14 + (i - 1) * 50, 32),
+			Size = UDim2.fromOffset(40, 34),
+			BorderSizePixel = 0,
+			Text = "",
+			AutoButtonColor = false,
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			ZIndex = 6,
+		}, presetCard)
+		AddCorner(swatch, 10)
+		Create("UIGradient", { Color = ColorSequence.new(preset[2], preset[3]), Rotation = 45 }, swatch)
+		EnableRipples(swatch)
+		swatch.MouseEnter:Connect(function()
+			Tween(swatch, 0.15, { Position = UDim2.fromOffset(14 + (i - 1) * 50, 28) })
+		end)
+		swatch.MouseLeave:Connect(function()
+			Tween(swatch, 0.15, { Position = UDim2.fromOffset(14 + (i - 1) * 50, 32) })
+		end)
+		swatch.Activated:Connect(function()
+			Theme.Accent, Theme.Accent2 = preset[2], preset[3]
+			RefreshTheme()
+			SyncColorSliders()
+			Notify("Theme", preset[1] .. " applied.")
+		end)
+	end
+end
+
+local function AddColorChannelSlider(label, themeKey, channel)
+	local slider = CreateSlider(SettingsPage, label, 0, 255, math.floor(Theme[themeKey][channel] * 255 + 0.5), 1, function(val)
+		local col = Theme[themeKey]
+		local r, g, b = col.R * 255, col.G * 255, col.B * 255
+		if channel == "R" then
+			r = val
+		elseif channel == "G" then
+			g = val
+		else
+			b = val
+		end
+		Theme[themeKey] = Color3.fromRGB(r, g, b)
+		RefreshTheme()
+	end)
+	table.insert(ColorSliders, { Slider = slider, Key = themeKey, Channel = channel })
+end
+
+CreateSection(SettingsPage, "Primary Color")
+AddColorChannelSlider("Red", "Accent", "R")
+AddColorChannelSlider("Green", "Accent", "G")
+AddColorChannelSlider("Blue", "Accent", "B")
+
+CreateSection(SettingsPage, "Secondary Color")
+AddColorChannelSlider("Red ", "Accent2", "R")
+AddColorChannelSlider("Green ", "Accent2", "G")
+AddColorChannelSlider("Blue ", "Accent2", "B")
+
+CreateSection(SettingsPage, "Window")
+local ScaleSlider = CreateSlider(SettingsPage, "UI Scale", 0.5, 1.5, 1, 0.05, function(val)
+	Settings.UIScale = val
+	if UpdateScale then
+		UpdateScale()
+	end
+end)
+
+local TransparencySlider = CreateSlider(SettingsPage, "Panel Transparency", 0, 0.8, 0, 0.05, function(val)
+	Settings.PanelTransparency = val
+	MainCanvas.BackgroundTransparency = val
+end)
+
+CreateSection(SettingsPage, "Effects")
+local BlurToggle = CreateToggle(SettingsPage, "Background Blur", "Blur the game behind the hub.", true, function(val)
+	Settings.Blur = val
+	SetBlur(true)
+end)
+
+local ParticlesToggle = CreateToggle(SettingsPage, "Particles & Aurora", "Floating particles and glow orbs.", true, function(val)
+	Settings.Particles = val
+	for _, group in ipairs(ParticleGroups) do
+		group.Container.Visible = val
+	end
+end)
+
+local BorderToggle = CreateToggle(SettingsPage, "Animated Border", "Rotating neon outline.", true, function(val)
+	Settings.AnimBorder = val
+end)
+
+local RipplesToggle = CreateToggle(SettingsPage, "Click Ripples", "Ripple effect on buttons.", true, function(val)
+	Settings.Ripples = val
+end)
+
+local KeybindBtn
+local RebindingKey = false
+do
+	CreateSection(SettingsPage, "Controls")
+	local keyCard = CreateCard(SettingsPage, 54)
+	CreateLabel(keyCard, "Toggle Keybind", UDim2.fromOffset(14, 8), UDim2.new(1, -130, 0, 20), 13, "Text", true)
+	CreateLabel(keyCard, "Show or hide the hub.", UDim2.fromOffset(14, 29), UDim2.new(1, -130, 0, 16), 10, "SubText")
+	KeybindBtn = Create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(100, 32),
+		BorderSizePixel = 0,
+		Text = Settings.ToggleKey.Name,
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		AutoButtonColor = false,
+		ZIndex = 6,
+	}, keyCard)
+	BindTheme(KeybindBtn, "BackgroundColor3", "Panel3")
+	BindTheme(KeybindBtn, "TextColor3", "Text")
+	AddCorner(KeybindBtn, 9)
+	EnableRipples(KeybindBtn)
+	KeybindBtn.Activated:Connect(function()
+		RebindingKey = true
+		KeybindBtn.Text = "PRESS KEY..."
+	end)
+end
+
+CreateSection(SettingsPage, "Config")
+
+local function SaveConfig()
+	local function ColorToTable(c)
+		return { c.R, c.G, c.B }
+	end
+	local data = {
+		Accent = ColorToTable(Theme.Accent),
+		Accent2 = ColorToTable(Theme.Accent2),
+		UIScale = Settings.UIScale,
+		PanelTransparency = Settings.PanelTransparency,
+		ToggleKey = Settings.ToggleKey.Name,
+		Blur = Settings.Blur,
+		Particles = Settings.Particles,
+		AnimBorder = Settings.AnimBorder,
+		Ripples = Settings.Ripples,
+	}
+	local ok = pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+	end)
+	Notify("Config", ok and "Saved." or "File saving isn't available in this environment.")
+end
+
+local function LoadConfig()
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_FILE))
+	end)
+	if not ok or type(data) ~= "table" then
+		return false
+	end
+	local function TableToColor(t)
+		return Color3.new(t[1], t[2], t[3])
+	end
+	if data.Accent then
+		Theme.Accent = TableToColor(data.Accent)
+	end
+	if data.Accent2 then
+		Theme.Accent2 = TableToColor(data.Accent2)
+	end
+	RefreshTheme()
+	SyncColorSliders()
+	if data.UIScale then
+		ScaleSlider.Set(data.UIScale)
+	end
+	if data.PanelTransparency then
+		TransparencySlider.Set(data.PanelTransparency)
+	end
+	if data.Blur ~= nil then
+		BlurToggle.Set(data.Blur)
+	end
+	if data.Particles ~= nil then
+		ParticlesToggle.Set(data.Particles)
+	end
+	if data.AnimBorder ~= nil then
+		BorderToggle.Set(data.AnimBorder)
+	end
+	if data.Ripples ~= nil then
+		RipplesToggle.Set(data.Ripples)
+	end
+	if data.ToggleKey and Enum.KeyCode[data.ToggleKey] then
+		Settings.ToggleKey = Enum.KeyCode[data.ToggleKey]
+		KeybindBtn.Text = data.ToggleKey
+	end
+	return true
+end
+
+CreateButton(SettingsPage, "Save Config", "Save theme and settings.", "SAVE", SaveConfig)
+CreateButton(SettingsPage, "Load Config", "Load saved settings.", "LOAD", function()
+	Notify("Config", LoadConfig() and "Loaded." or "No saved config found.")
+end)
+CreateButton(SettingsPage, "Reset Theme", "Back to the Ocean theme.", "RESET", function()
+	Theme.Accent, Theme.Accent2 = ThemePresets[1][2], ThemePresets[1][3]
+	RefreshTheme()
+	SyncColorSliders()
+end)
+
+CreateSection(SettingsPage, "Danger Zone")
+
+function UnloadHub()
+	for _, conn in ipairs(Connections) do
+		conn:Disconnect()
+	end
+	_G.VersikHub = nil
+	BlurEffect:Destroy()
+	ScreenGui:Destroy()
+end
+
+CreateButton(SettingsPage, "Unload Hub", "Fully remove Versik Hub.", "UNLOAD", UnloadHub)
+
+-- ==========================================
+-- FLOATING MINIMIZE BUTTON & DRAGGING
+-- ==========================================
+local IsHubOpen = false
+local IsUnlocked = true
+local ComputedScale = 1
+
+local FloatingBtn = Create("TextButton", {
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, 24, 1, -24),
+	Size = UDim2.fromOffset(52, 52),
+	BorderSizePixel = 0,
+	Text = "",
+	TextSize = 22,
+	Font = Enum.Font.GothamBlack,
+	AutoButtonColor = false,
+	Visible = false,
+	ZIndex = 20,
+}, ScreenGui)
+BindTheme(FloatingBtn, "BackgroundColor3", "Panel2")
+BindTheme(FloatingBtn, "TextColor3", "Text")
+AddCorner(FloatingBtn, 26)
+AddAnimatedBorder(FloatingBtn, 2)
+AddGradient(FloatingBtn)
+CreateLogo(FloatingBtn, 32, UDim2.fromOffset(10, 10), 21, true)
+
+local PulseRing = Create("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(52, 52),
+	BackgroundTransparency = 1,
+	ZIndex = 19,
+}, FloatingBtn)
+AddCorner(PulseRing, 40)
+local PulseStroke = AddStroke(PulseRing, "Accent", 2, 0.5)
+
+function SetHubOpen(open)
+	if not IsUnlocked then
+		return
+	end
+	IsHubOpen = open
+	if open then
+		Root.Visible = true
+		FloatingBtn.Visible = false
+		MainCanvas.GroupTransparency = 1
+		RootScale.Scale = ComputedScale * 0.85
+		Tween(MainCanvas, 0.4, { GroupTransparency = 0 })
+		Tween(RootScale, 0.5, { Scale = ComputedScale }, Enum.EasingStyle.Back)
+		SetBlur(true)
+	else
+		Tween(MainCanvas, 0.25, { GroupTransparency = 1 })
+		Tween(RootScale, 0.3, { Scale = ComputedScale * 0.9 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		SetBlur(false)
+		task.delay(0.3, function()
+			if not IsHubOpen then
+				Root.Visible = false
+				FloatingBtn.Visible = true
+			end
+		end)
+	end
+end
+
+CloseBtn.Activated:Connect(function()
+	SetHubOpen(false)
+end)
+
+local function MakeDraggable(targetFrame, dragHandle)
+	local dragging, startInputPos, startFramePos = false, nil, nil
+	local state = { Moved = 0 }
+	dragHandle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, startInputPos, startFramePos = true, input.Position, targetFrame.Position
+			state.Moved = 0
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+	Connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - startInputPos
+			state.Moved = math.max(state.Moved, delta.Magnitude)
+			targetFrame.Position = UDim2.new(
+				startFramePos.X.Scale,
+				startFramePos.X.Offset + delta.X,
+				startFramePos.Y.Scale,
+				startFramePos.Y.Offset + delta.Y
+			)
+		end
+	end)
+	return state
+end
+
+MakeDraggable(Root, TopBar)
+local floatDragState = MakeDraggable(FloatingBtn, FloatingBtn)
+FloatingBtn.Activated:Connect(function()
+	if floatDragState.Moved < 6 then
+		SetHubOpen(true)
+	end
+end)
+
+Connect(UserInputService.InputBegan, function(input, gameProcessed)
+	if RebindingKey and input.UserInputType == Enum.UserInputType.Keyboard then
+		Settings.ToggleKey = input.KeyCode
+		KeybindBtn.Text = input.KeyCode.Name
+		RebindingKey = false
+		return
+	end
+	if not gameProcessed and input.KeyCode == Settings.ToggleKey then
+		SetHubOpen(not IsHubOpen)
+	end
+end)
+
+function UpdateScale()
+	local vp = Camera.ViewportSize
+	local fitScale = math.min((vp.X - 24) / 700, (vp.Y - 40) / 470)
+	ComputedScale = math.clamp(math.min(Settings.UIScale, fitScale), 0.3, 1.5)
+	if IsHubOpen then
+		RootScale.Scale = ComputedScale
+	end
+end
+UpdateScale()
+Connect(Camera:GetPropertyChangedSignal("ViewportSize"), UpdateScale)
+
+-- ==========================================
+-- RENDERSTEPPED ANIMATION LOOP
+-- ==========================================
+local smoothedFps, statsTimer = 60, 0
+Connect(RunService.RenderStepped, function(dt)
+	local now = os.clock()
+	smoothedFps = smoothedFps + (1 / math.max(dt, 1e-3) - smoothedFps) * 0.05
+	statsTimer += dt
+	if statsTimer >= 0.5 then
+		statsTimer = 0
+		StatusLabel.Text = string.format("●  CONNECTED   ·   %d FPS   ·   %d PLAYERS", math.floor(smoothedFps + 0.5), #Players:GetPlayers())
+	end
+
+	for i, grad in ipairs(Gradients) do
+		if grad.G.Parent then
+			if grad.Mode == "rotate" then
+				if Settings.AnimBorder then
+					grad.G.Rotation = (now * 80 + i * 15) % 360
+				end
+			elseif grad.Mode ~= "static" then
+				grad.G.Offset = Vector2.new(math.sin(now * 0.65 + i * 0.12) * 0.6, 0)
+			end
+		end
+	end
+
+	if Settings.Particles then
+		for _, group in ipairs(ParticleGroups) do
+			if group.Container.Parent and group.Container.Visible and Root.Visible then
+				for _, p in ipairs(group.List) do
+					local pos = p.P.Position
+					local newY = pos.Y.Scale - p.Speed * dt
+					local newX = pos.X.Scale + p.Drift * dt
+					if newY < -0.05 then
+						newY, newX = 1.05, math.random()
+					end
+					p.P.Position = UDim2.fromScale(newX, newY)
+					p.P.BackgroundTransparency = math.clamp(p.Base + math.sin(now * 2 + p.Phase) * 0.18, 0.2, 0.95)
+				end
+			end
+		end
+		for _, orb in ipairs(GlowOrbs) do
+			if orb.O.Parent then
+				orb.O.Position = UDim2.fromScale(
+					orb.X + math.sin(now * 0.3 + orb.Phase) * 0.06,
+					orb.Y + math.cos(now * 0.25 + orb.Phase) * 0.06
+				)
+				orb.O.BackgroundTransparency = 0.9 + math.sin(now * 0.8 + orb.Phase) * 0.04
+				orb.O.Visible = true
+			end
+		end
+	else
+		for _, orb in ipairs(GlowOrbs) do
+			orb.O.Visible = false
+		end
+	end
+
+	if FloatingBtn.Visible then
+		local t = (now % 1.6) / 1.6
+		PulseRing.Size = UDim2.fromOffset(52 + t * 26, 52 + t * 26)
+		PulseStroke.Transparency = 0.3 + t * 0.7
+	end
+end)
+
+-- Expose Global API
+_G.VersikHub = {
+	HomePage = HomePage,
+	CreateTab = CreateTab,
+	Section = CreateSection,
+	Button = CreateButton,
+	Toggle = CreateToggle,
+	Slider = CreateSlider,
+	Card = CreateCard,
+	Label = CreateLabel,
+	Notify = Notify,
+	Theme = Theme,
+	Settings = Settings,
+	Open = function() SetHubOpen(true) end,
+	Close = function() SetHubOpen(false) end,
+	Unload = UnloadHub,
+}
+
+ActiveTab = nil
+local firstTab = "Settings"
+for tabName, idx in pairs(TabIndices) do
+	if idx == 1 then
+		firstTab = tabName
+	end
+end
+SwitchTab(firstTab, true)
+Root.Visible = false
+FloatingBtn.Visible = false
+RootScale.Scale = 0.85
+LoadConfig()
+SetHubOpen(true)
+Notify("Versik Universal", "Loaded.")
